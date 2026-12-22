@@ -1,0 +1,1193 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HandPaint</title>
+<style>
+html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+#box { position: absolute; inset: 0; box-sizing: border-box; border: 1px solid #111111; overflow: hidden; }
+#hint { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; z-index: 0;
+  font: 10px "Courier New", Courier, monospace; color: #111111; pointer-events: none; user-select: none; -webkit-user-select: none; }
+#paint, #overlay { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+#paint { z-index: 1; touch-action: none; cursor: none; }
+#overlay { z-index: 2; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="box">
+  <div id="hint">click and drag to paint</div>
+  <canvas id="paint"></canvas>
+  <canvas id="overlay"></canvas>
+</div>
+<script>
+/* ---- js/shaders.js ---- */
+/* GLSL for the HandPaint web engine.  Every paint surface ("layer") is four RGBA16F textures at simulation size:
+ *   T0 = pigments 0-3          T1 = (pigment 4, qm, vm, zm)    qm / vm / zm = palette share, colour-set id and dither size,
+ *   T2 = solid paint (r*c, g*c, b*c, c)      T3 = (wet, damp, top, m)    each weighted by the mass m, and all of them diffusing
+ *                                                                        together, so qm/m, vm/m, zm/m stay meaningful as paint bleeds
+ * Canvas pixel coordinates are y-down (like the Python app); texture space is y-up, hence the flips below. */
+(function (HP) {
+'use strict';
+
+const HEAD = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+uniform vec2 uCanvas;          // logical canvas size in px (e.g. 1280x720)
+vec2 canvasPos(vec2 uv) { return vec2(uv.x * uCanvas.x, (1.0 - uv.y) * uCanvas.y); }
+const vec4 STR = vec4(1.00, 0.85, 0.95, 1.00);
+const float STR4 = 0.80;
+float erf_(float x) {                      // Abramowitz & Stegun 7.1.26
+  float s = sign(x); x = abs(x);
+  float t = 1.0 / (1.0 + 0.3275911 * x);
+  float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-x * x);
+  return s * y;
+}
+float segDist(vec2 p, vec2 a, vec2 b) {
+  vec2 pa = p - a, ba = b - a;
+  float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+  return length(pa - ba * h);
+}
+// a hard-edged line of half-width R, blurred by a gaussian of sigma: the profile across it
+float strip(float d, float R, float sigma) {
+  float s = max(sigma, 0.05) * 1.41421356;
+  return 0.5 * (erf_((R - d) / s) + erf_((R + d) / s));
+}
+`;
+
+const VERT = `#version 300 es
+out vec2 vUv;
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  vUv = p;
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+// ---------------------------------------------------------------------------------------------------- brush
+const PAINT = HEAD + `
+in vec2 vUv;
+uniform sampler2D uT0, uT1, uT2, uT3, uNoise;
+uniform vec2 uA, uB;           // segment, canvas px
+uniform float uR, uSoft, uAmount, uWf;
+uniform vec4 uW0; uniform float uW4;   // pigment weights
+uniform float uPalette, uVer, uSize;
+uniform vec4 uSolid;           // rgb * m, m
+uniform float uIsPig, uIsSolid;
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+layout(location = 2) out vec4 o2;
+layout(location = 3) out vec4 o3;
+void main() {
+  vec4 t0 = texture(uT0, vUv), t1 = texture(uT1, vUv), t2 = texture(uT2, vUv), t3 = texture(uT3, vUv);
+  vec2 p = canvasPos(vUv);
+  float d = segDist(p, uA, uB);
+  float sig = (0.10 + 0.40 * uSoft) * uR + 0.6 + 2.5 * uSoft;
+  float cf = 0.6 * (1.0 - 0.35 * uSoft);
+  float water = strip(d, uR, sig);
+  float shapeCore = strip(d, uR * cf, sig);
+  float fib = 1.0 + 0.55 * (texture(uNoise, p / vec2(300.0, 170.0)).r - 0.5) * 2.0;
+  fib = clamp(fib, 0.15, 2.4);
+  float core = shapeCore * ((0.78 + 0.22 * fib) * uAmount / cf);
+  float cover = clamp(shapeCore * 1.6, 0.0, 1.0);
+  // water
+  t3.r = max(t3.r, water * uWf);
+  t3.g = max(t3.g, water * uWf);
+  t3.b += (uIsSolid - t3.b) * cover;      // which kind of paint was laid last: 1 = solid on top
+  if (uIsPig > 0.5) {
+    t0 = min(t0 + core * uW0 * STR, vec4(2.2));
+    t1.r = min(t1.r + core * uW4 * STR4, 2.2);
+  }
+  if (uIsSolid > 0.5) {
+    float conc = t2.a;
+    float dep = core * uSolid.a;
+    dep = min(conc + dep, 2.2) - conc;
+    vec3 newCol = uSolid.rgb / max(uSolid.a, 1e-5);
+    vec3 oldCol = conc > 1e-3 ? t2.rgb / max(conc, 1e-4) : newCol;
+    float take = 1.0 - exp(-3.6 * dep);
+    vec3 mixed = oldCol * (1.0 - take) + newCol * take;
+    float total = conc + dep;
+    t2 = vec4(mixed * total, total);
+  }
+  float mass = dot(t0, STR) + t1.r * STR4 + t2.a;
+  t3.a += (mass - t3.a) * cover;
+  if (uIsPig > 0.5) {
+    t1.g += (uPalette * mass - t1.g) * cover;
+    if (uPalette > 0.5) t1.b += (uVer * mass - t1.b) * cover;
+  }
+  if (uSize > 0.5) t1.a += (uSize * mass - t1.a) * cover;
+  o0 = t0; o1 = t1; o2 = t2; o3 = t3;
+}`;
+
+// ---------------------------------------------------------------------------------------------------- per-stroke style
+// One texture per layer remembering the settings (colour steps, colour bands, bleed, bleed duration) each stroke was
+// painted with, so changing a slider later only affects future strokes.  r = 0 means "no stroke here".
+const STYLE = HEAD + `
+in vec2 vUv;
+uniform sampler2D uSt;
+uniform vec2 uA, uB;
+uniform float uR, uSoft;
+uniform vec4 uVals;
+out vec4 o;
+void main() {
+  vec4 st = texture(uSt, vUv);
+  float d = segDist(canvasPos(vUv), uA, uB);
+  float reach = uR * 1.3 + 14.0;                                  // a bit wider than the brush: paint bleeds and flows outward
+  float cover = clamp(strip(d, reach * 0.8, reach * 0.25) * 1.6, 0.0, 1.0);
+  float core = clamp(strip(d, uR * 0.6, 0.1 * uR + 2.0) * 1.6, 0.0, 1.0);   // the stroke's own body takes the new look fully
+  if (cover > 0.02) st = st.r < 0.5 ? uVals : mix(st, uVals, max(core, st.r < 0.5 ? 1.0 : 0.35 * cover));
+  o = st;
+}`;
+
+// ---------------------------------------------------------------------------------------------------- smudge / erase
+const SMUDGE = HEAD + `
+in vec2 vUv;
+uniform sampler2D uT0, uT1, uT2, uT3;       // this layer
+uniform sampler2D uO0, uO1, uO2, uO3;       // the other layer (its paint is picked up too)
+uniform vec2 uA, uB;
+uniform float uR, uSoft, uStrength, uRole;  // role 0: target (receives the smear), 1: source (loses what is picked up)
+uniform float uSize;
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+layout(location = 2) out vec4 o2;
+layout(location = 3) out vec4 o3;
+void main() {
+  vec4 a0 = texture(uT0, vUv), a1 = texture(uT1, vUv), a2 = texture(uT2, vUv), a3 = texture(uT3, vUv);
+  float sig = (0.12 + 0.4 * uSoft) * uR + 0.6;
+  float w = strip(segDist(canvasPos(vUv), uA, uB), uR, sig) * uStrength;
+  vec2 v = uB - uA;                         // content moves with the finger: new(x) = old(x - v)
+  vec2 src = vUv - vec2(v.x / uCanvas.x, -v.y / uCanvas.y);
+  if (uRole < 0.5) {
+    vec4 m0 = texture(uT0, src) + texture(uO0, src);
+    vec4 m1 = texture(uT1, src) + texture(uO1, src);
+    vec4 m2 = texture(uT2, src) + texture(uO2, src);
+    a0 = max(a0 + (m0 - a0) * w, 0.0);
+    a1 = max(a1 + (m1 - a1) * w, 0.0);
+    a2 = max(a2 + (m2 - a2) * w, 0.0);
+    vec4 s3 = texture(uT3, src);
+    a3.b += (s3.b - a3.b) * w;
+    a3.a = max(a3.a + ((s3.a + texture(uO3, src).a) - a3.a) * w, 0.0);   // mass moves with the paint
+    if (uSize > 0.5 && w > 0.3) a1.a = uSize * a3.a;   // the smear itself is dithered at the current size
+  } else {
+    a0 *= (1.0 - w); a1 *= (1.0 - w); a2 *= (1.0 - w); a3.a *= (1.0 - w);
+  }
+  o0 = a0; o1 = a1; o2 = a2; o3 = a3;
+}`;
+
+const ERASE = HEAD + `
+in vec2 vUv;
+uniform sampler2D uT0, uT1, uT2, uT3;
+uniform vec2 uA, uB;
+uniform float uR, uSoft;
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+layout(location = 2) out vec4 o2;
+layout(location = 3) out vec4 o3;
+void main() {
+  vec4 a0 = texture(uT0, vUv), a1 = texture(uT1, vUv), a2 = texture(uT2, vUv), a3 = texture(uT3, vUv);
+  float sig = (0.12 + 0.4 * uSoft) * uR + 0.6;
+  float k = 1.0 - clamp(strip(segDist(canvasPos(vUv), uA, uB), uR, sig) * 1.8, 0.0, 1.0);
+  a3.ga *= k;
+  a3.r = a3.r * k - 0.6 * (1.0 - k);        // rubbed-out paper is locked dry (negative wetness) so neighbouring paint can't bleed back in
+  o0 = a0 * k; o1 = a1 * k; o2 = a2 * k; o3 = a3;
+}`;
+
+// which layer is on top where a stroke lands (1 = dithered layer, 0 = smooth layer)
+const ORDER = HEAD + `
+in vec2 vUv;
+uniform sampler2D uOrd;
+uniform vec2 uA, uB;
+uniform float uR, uSoft, uValue;
+out vec4 o;
+void main() {
+  float sig = (0.10 + 0.40 * uSoft) * uR + 0.6 + 2.5 * uSoft;
+  float cf = 0.6 * (1.0 - 0.35 * uSoft);
+  float cover = clamp(strip(segDist(canvasPos(vUv), uA, uB), uR * cf, sig) * 1.6, 0.0, 1.0);
+  float cur = texture(uOrd, vUv).r;
+  o = vec4(cur + (uValue - cur) * cover, 0.0, 0.0, 1.0);
+}`;
+
+const COPY = HEAD + `
+in vec2 vUv;
+uniform sampler2D uT0, uT1, uT2, uT3;
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+layout(location = 2) out vec4 o2;
+layout(location = 3) out vec4 o3;
+void main() { o0 = texture(uT0, vUv); o1 = texture(uT1, vUv); o2 = texture(uT2, vUv); o3 = texture(uT3, vUv); }`;
+
+const COPY1 = HEAD + `
+in vec2 vUv;
+uniform sampler2D uT;
+out vec4 o;
+void main() { o = texture(uT, vUv); }`;
+
+// ---------------------------------------------------------------------------------------------------- physics
+// (1) shrink the fields to a quarter size, once weighted by the wet mask and once plain
+const PREP = HEAD + `
+in vec2 vUv;
+uniform sampler2D uT0, uT1, uT2, uT3;
+uniform float uMasked;
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+layout(location = 2) out vec4 o2;
+layout(location = 3) out vec4 o3;
+void main() {
+  vec4 t0 = texture(uT0, vUv), t1 = texture(uT1, vUv), t2 = texture(uT2, vUv), t3 = texture(uT3, vUv);
+  if (uMasked > 0.5) {
+    float m = clamp((t3.r - 0.05) / 0.2, 0.0, 1.0);
+    o0 = t0 * m; o1 = t1 * m; o2 = t2 * m; o3 = vec4(m, t3.a * m, 0.0, 0.0);
+  } else {
+    o0 = t0; o1 = t1; o2 = t2; o3 = vec4(t3.r, t3.g, t3.a, 0.0);
+  }
+}`;
+
+// (2) separable gaussian, each of the 16 channels with its own sigma (in texels of this texture)
+const BLUR = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uI0, uI1, uI2, uI3;
+uniform vec2 uStep;                 // one texel along the blur direction, in uv
+uniform vec4 uS0, uS1, uS2, uS3;    // sigmas per channel
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+layout(location = 2) out vec4 o2;
+layout(location = 3) out vec4 o3;
+void main() {
+  vec4 a0 = vec4(0), a1 = vec4(0), a2 = vec4(0), a3 = vec4(0);
+  vec4 w0 = vec4(0), w1 = vec4(0), w2 = vec4(0), w3 = vec4(0);
+  for (int i = -9; i <= 9; i++) {
+    float x = float(i);
+    vec4 k0 = exp(-x * x / (2.0 * max(uS0 * uS0, vec4(1e-3))));
+    vec4 k1 = exp(-x * x / (2.0 * max(uS1 * uS1, vec4(1e-3))));
+    vec4 k2 = exp(-x * x / (2.0 * max(uS2 * uS2, vec4(1e-3))));
+    vec4 k3 = exp(-x * x / (2.0 * max(uS3 * uS3, vec4(1e-3))));
+    vec2 uv = vUv + uStep * x;
+    a0 += texture(uI0, uv) * k0; w0 += k0;
+    a1 += texture(uI1, uv) * k1; w1 += k1;
+    a2 += texture(uI2, uv) * k2; w2 += k2;
+    a3 += texture(uI3, uv) * k3; w3 += k3;
+  }
+  o0 = a0 / w0; o1 = a1 / w1; o2 = a2 / w2; o3 = a3 / w3;
+}`;
+
+// (3) the bleed itself
+const PHYS = HEAD + `
+in vec2 vUv;
+uniform sampler2D uT0, uT1, uT2, uT3;       // current fields
+uniform sampler2D uM0, uM1, uM2, uM3;       // blurred, weighted by the wet mask (M3.r = blurred mask, M3.g = blurred mass)
+uniform sampler2D uU0, uU1, uU2, uU3;       // blurred, plain (U3 = blurred wet, damp, mass)
+uniform sampler2D uNoise, uSt;
+uniform vec2 uTexel;                        // one sim texel in uv
+uniform vec2 uMidTexel;                     // one blurred-texture texel in uv
+uniform float uDts, uBleed, uDecay, uFront, uFlow, uSlow;
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+layout(location = 2) out vec4 o2;
+layout(location = 3) out vec4 o3;
+void main() {
+  vec4 t0 = texture(uT0, vUv), t1 = texture(uT1, vUv), t2 = texture(uT2, vUv), t3 = texture(uT3, vUv);
+  vec4 b0 = t0, b1 = t1, b2 = t2, b3 = t3;
+  vec2 p = canvasPos(vUv);
+  float wet = t3.r, damp = t3.g;
+  float mask = clamp((wet - 0.05) / 0.2, 0.0, 1.0);
+  vec4 nz = texture(uNoise, p / vec2(300.0, 170.0));
+  float fib = clamp(1.0 + 1.1 * (nz.r - 0.5), 0.15, 2.4);
+  float adv = clamp(1.0 + 1.8 * (nz.g - 0.5), 0.0, 3.0);
+  float rate = clamp(0.78 * uDts * mask * fib, 0.0, 0.9);
+  vec4 m3 = texture(uM3, vUv);
+  float den = m3.r + 1e-4;
+  // the two low-mobility pigments (sienna, indigo) spread by only ~1 texel: blurred right here at full simulation resolution
+  vec4 loc0 = vec4(0.0), loc1 = vec4(0.0);
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+    float k = (i == 0 ? 2.0 : 1.0) * (j == 0 ? 2.0 : 1.0) / 16.0;
+    vec2 q = vUv + vec2(float(i), float(j)) * uTexel;
+    loc0 += texture(uT0, q) * k; loc1 += texture(uT1, q) * k;
+  }
+  // fast bleed: diffusion through the wet paper only
+  vec4 f0 = texture(uM0, vUv) / den, f1 = texture(uM1, vUv) / den;
+  f0.g = loc0.g; f1.r = loc1.r;
+  t0 += rate * (f0 - b0);
+  t1 += rate * (f1 - b1);
+  t2 += rate * (texture(uM2, vUv) / den - b2);
+  t3.a += rate * (m3.g / den - b3.a);
+  // slow, endless bleed: follows the spread-out moisture, no wet-edge pinning
+  vec4 u3 = texture(uU3, vUv);
+  vec4 stl = texture(uSt, vUv);
+  float bleedHere = stl.r > 0.5 ? stl.b : uBleed;
+  float rs = clamp(0.10 * uSlow * bleedHere * uDts * u3.g * clamp(damp * 5.0, 0.0, 1.0) * (1.0 - 0.85 * clamp(wet * 2.0, 0.0, 1.0)), 0.0, 0.5);   // (only where the paper is damp itself, so rubbed-out paint stays gone)
+  vec4 s0 = texture(uU0, vUv), s1 = texture(uU1, vUv);
+  s0.g = loc0.g; s1.r = loc1.r;
+  t0 += rs * (s0 - b0);
+  t1 += rs * (s1 - b1);
+  t2 += rs * (texture(uU2, vUv) - b2);
+  t3.a += rs * (u3.b - b3.a);
+  // outward flow down the wetness gradient, broken up by noise: feathered edges and a bit of extra reach
+  float gx = texture(uU3, vUv + vec2(uMidTexel.x, 0.0)).r - texture(uU3, vUv - vec2(uMidTexel.x, 0.0)).r;
+  float gy = texture(uU3, vUv + vec2(0.0, uMidTexel.y)).r - texture(uU3, vUv - vec2(0.0, uMidTexel.y)).r;
+  vec2 g = vec2(gx / (2.0 * uMidTexel.x * uCanvas.x), gy / (2.0 * uMidTexel.y * uCanvas.y));   // wetness per canvas px (x right, y up)
+  vec2 disp = g * (uFlow * uDts * adv * mask);
+  float lim = 6.0;
+  disp = clamp(disp, vec2(-lim), vec2(lim));
+  vec2 duv = disp / uCanvas;
+  t0 += (texture(uT0, vUv + duv) - b0) * vec4(0.55, 0.30, 1.00, 0.85);
+  t1 += (texture(uT1, vUv + duv) - b1) * vec4(0.20, 0.5, 0.5, 0.5);
+  t2 += (texture(uT2, vUv + duv) - b2) * 0.5;
+  t3.a += (texture(uT3, vUv + duv).a - b3.a) * 0.5;
+  t0 = clamp(t0, 0.0, 2.2); t1 = max(t1, 0.0); t1.r = min(t1.r, 2.2); t2 = max(t2, 0.0); t3.a = max(t3.a, 0.0);
+  // water creeps out from the brush (unevenly) and then evaporates
+  float fr = 0.0;
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) fr = max(fr, texture(uT3, vUv + vec2(float(i), float(j)) * uTexel * 0.5).r);
+  float front = fr * (uFront + 0.034 * clamp(0.6 + 0.3 * (nz.b - 0.5) * 2.0, 0.0, 1.0));
+  float dried = wet - 0.0028 * uDts * (1.0 + 0.35 * (nz.b - 0.5) * 2.0);
+  float nw = max(dried, front - 0.0015 * uDts);
+  if (nw < 0.004) nw = 0.0;
+  if (wet < 0.0) nw = min(wet + 0.0015 * uDts, 0.0);   // locked dry by the eraser: stays dry for a good while
+  float nd = (damp * 0.985 + u3.g * 0.015) * (stl.r > 0.5 ? exp(-uDts / (stl.a * 30.0)) : uDecay);   // (the moisture itself spreads slowly)
+  if (nd < 0.004) nd = 0.0;
+  o0 = t0; o1 = t1; o2 = t2; o3 = vec4(nw, nd, t3.b, t3.a);
+}`;
+
+// ---------------------------------------------------------------------------------------------------- render
+const RENDER = HEAD + `
+in vec2 vUv;
+vec2 UV;                                    // UV, flipped when uFlip is set (frames read back top-down)
+uniform sampler2D uD0, uD1, uD2, uD3;       // dithered layer
+uniform sampler2D uS0, uS1, uS2, uS3;       // smooth layer
+uniform sampler2D uOrd, uLut, uStD, uStS;
+uniform float uLevels, uBand, uDefaultSize, uDitherOn;   // uDitherOn: bit 0 = draw the dithered layer, bit 1 = the smooth one
+uniform float uBlockScale;                  // canvas px -> output px, so exports get proportionally bigger blocks
+uniform vec4 uBg;                           // page background: rgb, alpha
+uniform float uChecker;                     // 1 = show a checkerboard where the background is transparent (screen only)
+uniform float uOutAlpha;                    // 0 = flatten over the background, 1 = keep alpha (premultiplied), 2 = straight RGBA, 3 = straight colour only, 4 = alpha as a grey picture
+uniform float uFlip;
+uniform vec2 uOutSize;
+out vec4 outColor;
+
+const float BAYER[64] = float[64](
+   0.,32., 8.,40., 2.,34.,10.,42.,   48.,16.,56.,24.,50.,18.,58.,26.,
+  12.,44., 4.,36.,14.,46., 6.,38.,   60.,28.,52.,20.,62.,30.,54.,22.,
+   3.,35.,11.,43., 1.,33., 9.,41.,   51.,19.,59.,27.,49.,17.,57.,25.,
+  15.,47., 7.,39.,13.,45., 5.,37.,   63.,31.,55.,23.,61.,29.,53.,21.);
+float bayer(vec2 cell, vec2 off) {
+  ivec2 c = ivec2(mod(cell + off, 8.0));
+  return (BAYER[c.y * 8 + c.x] + 0.5) / 64.0;
+}
+const vec4 OFF0A = vec4(-0.06, 0.06, 0.20, 0.52); const float OFF0B = 0.74;   // spectrum
+const vec4 OFF1A = vec4(0.27, 0.10, 0.0, 0.38);   const float OFF1B = 0.48;   // multicolor
+float thickCap(float t) { return t / sqrt(1.0 + (t / 3.0) * (t / 3.0)); }
+
+// returns premultiplied colour + alpha of one layer
+vec4 layer(sampler2D T0, sampler2D T1, sampler2D T2, sampler2D T3, sampler2D ST, bool dith) {
+  vec4 p = texture(T0, UV), q = texture(T1, UV), s = texture(T2, UV), m = texture(T3, UV);
+  vec4 stl = texture(ST, UV);
+  float levels = stl.r > 0.5 ? stl.r : uLevels, band = stl.r > 0.5 ? stl.g : uBand;   // each stroke keeps the settings it was painted with
+  vec2 cp = canvasPos(UV);
+  float t = dot(p, STR) + q.r * STR4;
+  float mm = max(m.a, 1e-3);
+  float sz = uDefaultSize;
+  if (dith && m.a > 0.02) sz = clamp(floor(q.a / mm + 0.5), 1.0, 8.0);
+  // (a stroke's own block size; the output may be a bigger rendering of the same canvas, so blocks scale with it)
+  vec2 cell = floor(cp / sz);
+  float thr = dith ? bayer(cell, vec2(0.0)) : 0.5;
+  float thr2 = dith ? bayer(cell, vec2(3.0, 5.0)) : 0.0;
+  vec4 rcol = vec4(0.0); float ar = 0.0;
+  if (t > 1e-3) {
+    float tm = max(t, 1e-3);
+    bool multi = q.g / mm > 0.5;
+    float ver = clamp(floor(q.b / mm + 0.5), 0.0, 11.0);
+    float n0 = dot(p, STR * OFF0A) + q.r * STR4 * OFF0B;
+    float n1 = dot(p, STR * OFF1A) + q.r * STR4 * OFF1B;
+    float u = (multi ? n1 : n0) / tm + band * thickCap(t);
+    float f = u - floor(u);
+    float pp = multi ? 1.0 - abs(2.0 * f - 1.0) : f;
+    float qv = dith ? floor(pp * levels + thr) / levels : pp;
+    float idx = multi ? floor(clamp(qv, 0.0, 1.0) * 255.0 + 0.5) : mod(floor(qv * 256.0), 256.0);
+    float row = multi ? 1.0 + ver : 0.0;
+    rcol = texelFetch(uLut, ivec2(int(idx), int(row)), 0);
+    float cov = clamp((t - 0.03) / 0.22, 0.0, 1.0);
+    ar = dith ? step(thr2 + 1e-6, cov) : cov;
+  }
+  float conc = s.a;
+  vec4 scol = vec4(0.0); float as = 0.0;
+  if (conc > 1e-4) {
+    as = 1.0 - exp(-3.6 * conc);
+    scol = vec4(clamp(s.rgb / conc, 0.0, 1.0), 1.0);
+    if (dith) as = step(thr2 + 1e-6, as);
+  }
+  float top = m.b;
+  vec3 prem; float a;
+  if (dith) {
+    bool useS = as > 0.0 && (top > 0.5 || ar <= 0.0);
+    bool useR = ar > 0.0 && !useS;
+    prem = useS ? scol.rgb : (useR ? rcol.rgb : vec3(0.0));
+    a = (useS || useR) ? 1.0 : 0.0;
+    prem *= a;
+  } else {
+    vec3 pr = rcol.rgb * ar, ps = scol.rgb * as;
+    float tw = clamp(top, 0.0, 1.0);
+    vec3 sOver = ps + pr * (1.0 - as), rOver = pr + ps * (1.0 - ar);
+    float aSOver = as + ar * (1.0 - as), aROver = ar + as * (1.0 - ar);
+    prem = mix(rOver, sOver, tw);
+    a = mix(aROver, aSOver, tw);
+  }
+  return vec4(prem, a);
+}
+
+void main() {
+  UV = uFlip > 0.5 ? vec2(vUv.x, 1.0 - vUv.y) : vUv;
+  vec4 D = (mod(uDitherOn, 2.0) > 0.5) ? layer(uD0, uD1, uD2, uD3, uStD, true) : vec4(0.0);
+  vec4 S = (uDitherOn > 1.5) ? layer(uS0, uS1, uS2, uS3, uStS, false) : vec4(0.0);
+  float ord = texture(uOrd, UV).r;
+  vec4 on = D + S * (1.0 - D.a);      // dithered layer over the smooth one
+  vec4 off = S + D * (1.0 - S.a);     // smooth layer over the dithered one
+  vec4 c = mix(off, on, clamp(ord, 0.0, 1.0));
+  if (uOutAlpha > 0.5) {              // export: paint over the (maybe transparent) background, premultiplied
+    vec4 bg = vec4(uBg.rgb * uBg.a, uBg.a);
+    outColor = c + bg * (1.0 - c.a);
+    if (uOutAlpha > 3.5) outColor = vec4(vec3(outColor.a), 1.0);                                                             // the matte (alpha as grey)
+    else if (uOutAlpha > 2.5) outColor = vec4(outColor.a > 0.0 ? outColor.rgb / outColor.a : vec3(0.0), 1.0);                // straight colour, opaque
+    else if (uOutAlpha > 1.5) outColor = vec4(outColor.a > 0.0 ? outColor.rgb / outColor.a : vec3(0.0), outColor.a);        // straight RGBA
+  } else {
+    vec3 under = uBg.rgb;
+    if (uChecker > 0.5 && uBg.a < 0.999) {
+      vec2 g = floor(canvasPos(UV) / 10.0);
+      float chk = mod(g.x + g.y, 2.0) < 0.5 ? 1.0 : 0.84;
+      under = vec3(chk) * (1.0 - uBg.a) + uBg.rgb * uBg.a;
+    }
+    outColor = vec4(c.rgb + under * (1.0 - c.a), 1.0);
+  }
+}`;
+
+HP.shaders = { VERT, PAINT, SMUDGE, ERASE, ORDER, COPY, COPY1, PREP, BLUR, PHYS, RENDER, STYLE, HEAD };
+})(window.HP = window.HP || {});
+
+/* ---- js/engine.js ---- */
+/* HandPaint web engine: two paint layers (dithered + feathered) simulated and drawn with WebGL2.
+ * See shaders.js for how a layer is stored.  Coordinates everywhere are canvas pixels, y down (CW x CH, about
+ * 1280x720 worth of pixels whatever the aspect ratio), like the Python app. */
+(function (HP) {
+'use strict';
+
+const SPECTRUM = [[255, 70, 150], [255, 50, 55], [255, 150, 30], [255, 225, 60], [160, 255, 60], [50, 235, 110],
+  [40, 215, 185], [50, 220, 255], [70, 110, 255], [85, 60, 215], [150, 70, 255], [235, 50, 215]];
+const SUNSET = [[255, 236, 130], [255, 175, 45], [255, 95, 45], [255, 45, 105], [220, 35, 165], [125, 35, 160]];
+const MAX_VERSIONS = 12;
+
+function fitSize(area, ratio, even) {
+  even = even || 1;
+  const w = Math.max(even, Math.round(Math.sqrt(area * ratio) / even) * even);
+  return [w, Math.max(even, Math.round(w / ratio / even) * even)];
+}
+
+function rampRow(rgb, cyclic) {            // 256 colours, like the Python _ramp_lut
+  const out = new Uint8Array(256 * 4);
+  const n = rgb.length;
+  const ctrl = cyclic ? rgb.concat([rgb[0]]) : rgb;
+  for (let i = 0; i < 256; i++) {
+    const x = cyclic ? (i / 256) * n : (i / 255) * (n - 1);
+    const i0 = Math.min(Math.floor(x), ctrl.length - 2), f = x - i0;
+    for (let c = 0; c < 3; c++) out[i * 4 + c] = Math.round(ctrl[i0][c] * (1 - f) + ctrl[i0 + 1][c] * f);
+    out[i * 4 + 3] = 255;
+  }
+  return out;
+}
+
+function makeNoise(w, h, seed) {           // three channels of smooth value noise, roughly normal around 0.5
+  let s = seed >>> 0;
+  const rnd = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+  const gauss = () => { let a = 0; for (let i = 0; i < 6; i++) a += rnd(); return (a - 3) / Math.sqrt(0.5); };
+  const data = new Uint8Array(w * h * 4);
+  for (let ch = 0; ch < 3; ch++) {
+    const acc = new Float32Array(w * h);
+    for (const [gw, gh, wt] of [[10, 6, 1], [26, 15, 0.8], [70, 40, 0.6]]) {
+      const g = new Float32Array((gw + 1) * (gh + 1));
+      for (let i = 0; i < g.length; i++) g[i] = gauss();
+      for (let y = 0; y < h; y++) {
+        const fy = (y / h) * gh, y0 = Math.floor(fy), ty = fy - y0;
+        for (let x = 0; x < w; x++) {
+          const fx = (x / w) * gw, x0 = Math.floor(fx), tx = fx - x0;
+          const a = g[y0 * (gw + 1) + x0], b = g[y0 * (gw + 1) + x0 + 1], c = g[(y0 + 1) * (gw + 1) + x0], d = g[(y0 + 1) * (gw + 1) + x0 + 1];
+          acc[y * w + x] += wt * ((a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty);
+        }
+      }
+    }
+    let mean = 0, sq = 0;
+    for (let i = 0; i < acc.length; i++) mean += acc[i];
+    mean /= acc.length;
+    for (let i = 0; i < acc.length; i++) sq += (acc[i] - mean) ** 2;
+    const sd = Math.sqrt(sq / acc.length) + 1e-6;
+    for (let i = 0; i < acc.length; i++) data[i * 4 + ch] = Math.max(0, Math.min(255, Math.round(128 + ((acc[i] - mean) / sd) * 36)));
+  }
+  for (let i = 0; i < w * h; i++) data[i * 4 + 3] = 255;
+  return data;
+}
+
+class Engine {
+  constructor(canvas, opts) {
+    opts = opts || {};
+    const gl = this.gl = canvas.getContext('webgl2', { antialias: false, alpha: false, premultipliedAlpha: false, preserveDrawingBuffer: true });
+    if (!gl) throw new Error('WebGL2 is not available in this browser.');
+    if (!gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float'))
+      throw new Error('This browser cannot draw to floating-point textures.');
+    gl.getExtension('OES_texture_float_linear');
+    this.canvas = canvas;
+    this.progs = {};
+    this.build();
+    this.noise = this.makeTexture(256, 144, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, makeNoise(256, 144, 11), gl.LINEAR, gl.REPEAT);
+    this.lut = this.makeTexture(256, 1 + MAX_VERSIONS, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(256 * (1 + MAX_VERSIONS) * 4), gl.NEAREST, gl.CLAMP_TO_EDGE);
+    this.versions = [{ rgb: SUNSET.map(c => c.slice()), used: false }];
+    this.curVer = 0;
+    this.uploadLut();
+    // settings
+    this.levels = 16; this.band = 0.6; this.ditherPx = 3;
+    this.bleed = 1.0; this.tauSec = 60;
+    this.bg = [17, 17, 17]; this.bgAlpha = 1.0;
+    this.history = []; this.maxHistory = 20;
+    this.setAspect(16, 9, opts.area || 1280 * 720);
+  }
+
+  // ------------------------------------------------------------------------------------------------ GL helpers
+  compile(type, src) {
+    const gl = this.gl, s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) + '\n' + src.split('\n').map((l, i) => (i + 1) + ': ' + l).join('\n'));
+    return s;
+  }
+  program(name, frag) {
+    const gl = this.gl, p = gl.createProgram();
+    gl.attachShader(p, this.compile(gl.VERTEX_SHADER, HP.shaders.VERT));
+    gl.attachShader(p, this.compile(gl.FRAGMENT_SHADER, frag));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(name + ': ' + gl.getProgramInfoLog(p));
+    this.progs[name] = { p, loc: {} };
+  }
+  build() {
+    const S = HP.shaders;
+    for (const k of ['PAINT', 'SMUDGE', 'ERASE', 'ORDER', 'COPY', 'COPY1', 'PREP', 'BLUR', 'PHYS', 'RENDER', 'STYLE']) this.program(k, S[k]);
+    this.vao = this.gl.createVertexArray();
+  }
+  use(name) {
+    this.cur = this.progs[name];
+    this.gl.useProgram(this.cur.p);
+    this.nextUnit = 0;
+    if (name !== 'BLUR') this.set2('uCanvas', this.CW, this.CH);
+    return this;
+  }
+  loc(n) {
+    const c = this.cur;
+    if (!(n in c.loc)) c.loc[n] = this.gl.getUniformLocation(c.p, n);
+    return c.loc[n];
+  }
+  set1(n, v) { const l = this.loc(n); if (l) this.gl.uniform1f(l, v); return this; }
+  set2(n, a, b) { const l = this.loc(n); if (l) this.gl.uniform2f(l, a, b); return this; }
+  set4(n, a, b, c, d) { const l = this.loc(n); if (l) this.gl.uniform4f(l, a, b, c, d); return this; }
+  tex(n, t) {
+    const gl = this.gl, l = this.loc(n);
+    if (l) { gl.activeTexture(gl.TEXTURE0 + this.nextUnit); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(l, this.nextUnit); }
+    this.nextUnit++;
+    return this;
+  }
+  makeTexture(w, h, internal, format, type, data, filter, wrap) {
+    const gl = this.gl, t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, internal, w, h);
+    if (data) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, format, type, data);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+    return t;
+  }
+  floatTex(w, h) { const gl = this.gl; return this.makeTexture(w, h, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, null, gl.LINEAR, gl.CLAMP_TO_EDGE); }
+  // a set of n textures with a framebuffer that draws into all of them
+  makeSet(w, h, n) {
+    const gl = this.gl, tex = [], fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    for (let i = 0; i < n; i++) {
+      const t = this.floatTex(w, h);
+      tex.push(t);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, t, 0);
+    }
+    gl.drawBuffers(tex.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { tex, fbo, w, h };
+  }
+  freeSet(s) { const gl = this.gl; s.tex.forEach(t => gl.deleteTexture(t)); gl.deleteFramebuffer(s.fbo); }
+  draw(fbo, w, h) {
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.viewport(0, 0, w, h);
+    gl.bindVertexArray(this.vao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  clearSet(s, value) {
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, s.fbo);
+    for (let i = 0; i < s.tex.length; i++) gl.clearBufferfv(gl.COLOR, i, value || [0, 0, 0, 0]);
+  }
+
+  // ------------------------------------------------------------------------------------------------ canvas setup
+  setAspect(aw, ah, area) {
+    const gl = this.gl;
+    this.free();
+    this.area = area || this.area;
+    [this.CW, this.CH] = fitSize(this.area, aw / ah);
+    this.SW = Math.max(16, Math.round(this.CW / 2)); this.SH = Math.max(16, Math.round(this.CH / 2));
+    this.MW = Math.max(8, Math.round(this.SW / 2)); this.MH = Math.max(8, Math.round(this.SH / 2));
+    this.sc = Math.sqrt(this.CW * this.CH / (1280 * 720));
+    this.layers = [0, 1].map(() => ({ sets: [this.makeSet(this.SW, this.SH, 4), this.makeSet(this.SW, this.SH, 4)], cur: 0, has: false, st: [this.makeSet(this.SW, this.SH, 1), this.makeSet(this.SW, this.SH, 1)], sc: 0 }));
+    this.ord = [this.makeSet(this.SW, this.SH, 1), this.makeSet(this.SW, this.SH, 1)];
+    this.ordCur = 0;
+    this.mid = { mA: this.makeSet(this.MW, this.MH, 4), mB: this.makeSet(this.MW, this.MH, 4), uA: this.makeSet(this.MW, this.MH, 4), uB: this.makeSet(this.MW, this.MH, 4) };
+    this.history = [];
+    this.clearAll();
+  }
+  free() {
+    if (!this.layers) return;
+    for (const L of this.layers) { L.sets.forEach(s => this.freeSet(s)); L.st.forEach(s => this.freeSet(s)); }
+    this.ord.forEach(s => this.freeSet(s));
+    Object.values(this.mid).forEach(s => this.freeSet(s));
+    this.history.forEach(h => this.freeSnapshot(h));
+    this.history = [];
+  }
+  clearAll() {
+    for (const L of this.layers) { L.sets.forEach(s => this.clearSet(s)); L.st.forEach(s => this.clearSet(s)); L.has = false; L.cur = 0; L.sc = 0; }
+    this.ord.forEach(s => this.clearSet(s, [0.5, 0, 0, 1]));
+    this.ordCur = 0;
+  }
+  resetVersions() {
+    this.versions = [{ rgb: this.versions[this.curVer].rgb.map(c => c.slice()), used: false }];
+    this.curVer = 0;
+    this.uploadLut();
+  }
+
+  // ------------------------------------------------------------------------------------------------ palettes
+  uploadLut() {
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.lut);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, rampRow(SPECTRUM, true));
+    this.versions.forEach((v, i) => gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 1 + i, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, rampRow(v.rgb, false)));
+  }
+  get multiRgb() { return this.versions[this.curVer].rgb; }
+  /** Change one Multicolor colour; only strokes painted from now on use it (a used colour set is copied first). */
+  setMultiColor(index, rgb) {
+    let v = this.versions[this.curVer];
+    if (v.used && this.versions.length < MAX_VERSIONS) {
+      v = { rgb: v.rgb.map(c => c.slice()), used: false };
+      this.versions.push(v); this.curVer = this.versions.length - 1;
+    }
+    v.rgb[index] = rgb.slice();
+    this.uploadLut();
+  }
+  resetMulti() {
+    let v = this.versions[this.curVer];
+    if (v.used && this.versions.length < MAX_VERSIONS) {
+      v = { rgb: [], used: false }; this.versions.push(v); this.curVer = this.versions.length - 1;
+    }
+    v.rgb = SUNSET.map(c => c.slice());
+    this.uploadLut();
+  }
+
+  // ------------------------------------------------------------------------------------------------ brush operations
+  /** Lay paint along p0->p1.  o: {layer, radius, weights[5] (pigments), amount, softness, palette (0 rainbow | 1 multicolor),
+   *  solid: [r,g,b] 0-1 or null, solidLoad} */
+  paint(p0, p1, o) {
+    const L = this.layers[o.layer], src = L.sets[L.cur], dst = L.sets[1 - L.cur];
+    const w = o.weights, isPig = !o.solid && Math.max(...w) > 0.02;
+    const wf = 0.22 + 0.83 * Math.min(o.radius / (50 * this.sc), 1);
+    this.use('PAINT');
+    src.tex.forEach((t, i) => this.tex('uT' + i, t));
+    this.tex('uNoise', this.noise);
+    this.set2('uA', p0[0], p0[1]).set2('uB', p1[0], p1[1]).set1('uR', o.radius).set1('uSoft', o.softness)
+      .set1('uAmount', o.amount).set1('uWf', wf).set4('uW0', w[0], w[1], w[2], w[3]).set1('uW4', w[4])
+      .set1('uPalette', o.palette).set1('uVer', this.curVer).set1('uSize', o.layer === 0 ? this.ditherPx : 0)
+      .set1('uIsPig', isPig ? 1 : 0).set1('uIsSolid', o.solid ? 1 : 0);
+    const m = o.solidLoad || 0.3;
+    this.set4('uSolid', o.solid ? o.solid[0] * m : 0, o.solid ? o.solid[1] * m : 0, o.solid ? o.solid[2] * m : 0, o.solid ? m : 0);
+    this.draw(dst.fbo, this.SW, this.SH);
+    L.cur = 1 - L.cur; L.has = true;
+    this.stamp(L, p0, p1, o.radius, o.softness);
+    if (isPig && o.palette === 1) this.versions[this.curVer].used = true;
+    this.order(p0, p1, o.radius, o.softness, o.layer === 0 ? 1 : 0);
+  }
+  /** Remember the current look settings under this stroke (see the STYLE shader). */
+  stamp(L, p0, p1, r, soft) {
+    const src = L.st[L.sc], dst = L.st[1 - L.sc];
+    this.use('STYLE').tex('uSt', src.tex[0]);
+    this.set2('uA', p0[0], p0[1]).set2('uB', p1[0], p1[1]).set1('uR', r).set1('uSoft', soft).set4('uVals', this.levels, this.band, this.bleed, this.tauSec);
+    this.draw(dst.fbo, this.SW, this.SH);
+    L.sc = 1 - L.sc;
+  }
+  order(p0, p1, r, soft, value) {
+    const src = this.ord[this.ordCur], dst = this.ord[1 - this.ordCur];
+    this.use('ORDER').tex('uOrd', src.tex[0]);
+    this.set2('uA', p0[0], p0[1]).set2('uB', p1[0], p1[1]).set1('uR', r).set1('uSoft', soft).set1('uValue', value);
+    this.draw(dst.fbo, this.SW, this.SH);
+    this.ordCur = 1 - this.ordCur;
+  }
+  /** Smear the whole composition; the smear lands on layer `target` (0 = dithered, 1 = smooth). */
+  smudge(p0, p1, radius, softness, strength, target) {
+    const A = this.layers[target], O = this.layers[1 - target];
+    if (!A.has && !O.has) return;
+    if (Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 0.5) return;
+    const aSrc = A.sets[A.cur], aDst = A.sets[1 - A.cur], oSrc = O.sets[O.cur], oDst = O.sets[1 - O.cur];
+    this.use('SMUDGE');
+    aSrc.tex.forEach((t, i) => this.tex('uT' + i, t));
+    oSrc.tex.forEach((t, i) => this.tex('uO' + i, t));
+    this.set2('uA', p0[0], p0[1]).set2('uB', p1[0], p1[1]).set1('uR', radius).set1('uSoft', softness)
+      .set1('uStrength', strength).set1('uRole', 0).set1('uSize', target === 0 ? this.ditherPx : 0);
+    this.draw(aDst.fbo, this.SW, this.SH);
+    A.cur = 1 - A.cur; A.has = true;
+    if (O.has) {
+      this.use('SMUDGE');
+      oSrc.tex.forEach((t, i) => this.tex('uT' + i, t));
+      oSrc.tex.forEach((t, i) => this.tex('uO' + i, t));
+      this.set2('uA', p0[0], p0[1]).set2('uB', p1[0], p1[1]).set1('uR', radius).set1('uSoft', softness)
+        .set1('uStrength', strength).set1('uRole', 1).set1('uSize', 0);
+      this.draw(oDst.fbo, this.SW, this.SH);
+      O.cur = 1 - O.cur;
+    }
+    this.order(p0, p1, radius, softness, target === 0 ? 1 : 0);
+  }
+  erase(p0, p1, radius, softness) {
+    for (const L of this.layers) {
+      if (!L.has) continue;
+      const src = L.sets[L.cur], dst = L.sets[1 - L.cur];
+      this.use('ERASE');
+      src.tex.forEach((t, i) => this.tex('uT' + i, t));
+      this.set2('uA', p0[0], p0[1]).set2('uB', p1[0], p1[1]).set1('uR', radius).set1('uSoft', softness);
+      this.draw(dst.fbo, this.SW, this.SH);
+      L.cur = 1 - L.cur;
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------------ physics
+  step(dts) {
+    dts = Math.max(0.5, Math.min(4, dts));
+    const decay = Math.exp(-dts / (this.tauSec * 30));
+    const k = this.MW / this.CW;
+    const S = (a, b, c, d) => [a * k, b * k, c * k, d * k];
+    const sig = {
+      m: [S(4.0, 2.6, 9.0, 6.5), S(2.6, 5, 5, 5), S(5, 5, 5, 5), S(5, 5, 5, 5)],
+      u: [S(4.0, 2.6, 9.0, 6.5), S(2.6, 5, 5, 5), S(5, 5, 5, 5), S(7, 7, 5, 5)],
+    };
+    for (const L of this.layers) {
+      if (!L.has) continue;
+      const cur = L.sets[L.cur], nxt = L.sets[1 - L.cur];
+      for (const kind of ['m', 'u']) {
+        const A = this.mid[kind + 'A'], B = this.mid[kind + 'B'];
+        this.use('PREP');
+        cur.tex.forEach((t, i) => this.tex('uT' + i, t));
+        this.set1('uMasked', kind === 'm' ? 1 : 0);
+        this.draw(A.fbo, this.MW, this.MH);
+        for (const [from, to, dx, dy] of [[A, B, 1 / this.MW, 0], [B, A, 0, 1 / this.MH]]) {
+          this.use('BLUR');
+          from.tex.forEach((t, i) => this.tex('uI' + i, t));
+          this.set2('uStep', dx, dy);
+          sig[kind].forEach((s, i) => this.set4('uS' + i, s[0], s[1], s[2], s[3]));
+          this.draw(to.fbo, this.MW, this.MH);
+        }
+      }
+      this.use('PHYS');
+      cur.tex.forEach((t, i) => this.tex('uT' + i, t));
+      this.mid.mA.tex.forEach((t, i) => this.tex('uM' + i, t));
+      this.mid.uA.tex.forEach((t, i) => this.tex('uU' + i, t));
+      this.tex('uNoise', this.noise).tex('uSt', L.st[L.sc].tex[0]);
+      this.set2('uTexel', 1 / this.SW, 1 / this.SH).set2('uMidTexel', 1 / this.MW, 1 / this.MH).set1('uDts', dts).set1('uBleed', this.bleed).set1('uDecay', decay).set1('uFront', this.front || 0.952).set1('uFlow', this.flow == null ? 11 : this.flow).set1('uSlow', this.slow == null ? 1 : this.slow);
+      this.draw(nxt.fbo, this.SW, this.SH);
+      L.cur = 1 - L.cur;
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------------ drawing the result
+  /** Draw to the screen canvas (target null) or into an offscreen framebuffer. */
+  renderTo(fbo, w, h, opts) {
+    opts = opts || {};
+    const D = this.layers[0], Sm = this.layers[1];
+    this.use('RENDER');
+    D.sets[D.cur].tex.forEach((t, i) => this.tex('uD' + i, t));
+    Sm.sets[Sm.cur].tex.forEach((t, i) => this.tex('uS' + i, t));
+    this.tex('uOrd', this.ord[this.ordCur].tex[0]).tex('uLut', this.lut).tex('uStD', D.st[D.sc].tex[0]).tex('uStS', Sm.st[Sm.sc].tex[0]);
+    this.set1('uLevels', this.levels).set1('uBand', this.band).set1('uDefaultSize', this.ditherPx)
+      .set1('uDitherOn', (D.has ? 1 : 0) + (Sm.has ? 2 : 0))
+      .set4('uBg', this.bg[0] / 255, this.bg[1] / 255, this.bg[2] / 255, this.bgAlpha)
+      .set1('uChecker', opts.checker ? 1 : 0).set1('uOutAlpha', typeof opts.alpha === 'number' ? opts.alpha : (opts.alpha ? 1 : 0)).set1('uFlip', opts.flip ? 1 : 0).set2('uOutSize', w, h);
+    this.draw(fbo, w, h);
+  }
+  render() {
+    this.renderTo(null, this.canvas.width, this.canvas.height, { checker: this.showChecker !== false });
+  }
+  /** A PNG of the whole canvas at w x h, with transparency where the background is transparent. */
+  exportPNG(w, h) {
+    const gl = this.gl;
+    const tex = this.makeTexture(w, h, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, null, gl.NEAREST, gl.CLAMP_TO_EDGE);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+    this.renderTo(fbo, w, h, { alpha: true });
+    const px = new Uint8Array(w * h * 4);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteFramebuffer(fbo); gl.deleteTexture(tex);
+    const out = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {            // flip, and turn premultiplied colour back into straight colour
+      const s = (h - 1 - y) * w * 4, d = y * w * 4;
+      for (let x = 0; x < w; x++) {
+        const a = px[s + x * 4 + 3];
+        const inv = a > 0 ? 255 / a : 0;
+        out[d + x * 4] = Math.min(255, px[s + x * 4] * inv); out[d + x * 4 + 1] = Math.min(255, px[s + x * 4 + 1] * inv);
+        out[d + x * 4 + 2] = Math.min(255, px[s + x * 4 + 2] * inv); out[d + x * 4 + 3] = a;
+      }
+    }
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    c.getContext('2d').putImageData(new ImageData(out, w, h), 0, 0);
+    return new Promise(res => c.toBlob(res, 'image/png'));
+  }
+
+  /** The current picture as straight-alpha RGBA, top row first (for video frames).  Reuses one offscreen target per size. */
+  captureFrame(w, h, mode) {   // mode: 2 straight RGBA (default), 3 straight colour with alpha 1, 4 the alpha as a grey picture
+    const gl = this.gl;
+    if (!this.cap || this.cap.w !== w || this.cap.h !== h) {
+      if (this.cap) { gl.deleteFramebuffer(this.cap.fbo); gl.deleteTexture(this.cap.tex); }
+      const tex = this.makeTexture(w, h, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, null, gl.NEAREST, gl.CLAMP_TO_EDGE);
+      const fbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+      this.cap = { w, h, tex, fbo };
+    }
+    this.renderTo(this.cap.fbo, w, h, { alpha: mode || 2, flip: true });
+    const px = new Uint8ClampedArray(w * h * 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.cap.fbo);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return px;
+  }
+
+  // ------------------------------------------------------------------------------------------------ undo
+  snapshotNow() {
+    const snap = { layers: this.layers.map(L => ({ set: this.makeSet(this.SW, this.SH, 4), st: this.makeSet(this.SW, this.SH, 1), has: L.has })), ord: this.makeSet(this.SW, this.SH, 1),
+      versions: this.versions.map(v => ({ rgb: v.rgb.map(c => c.slice()), used: v.used })), curVer: this.curVer };
+    this.layers.forEach((L, i) => { this.copySet(L.sets[L.cur], snap.layers[i].set); this.copyOne(L.st[L.sc], snap.layers[i].st); });
+    this.use('COPY1').tex('uT', this.ord[this.ordCur].tex[0]);
+    this.draw(snap.ord.fbo, this.SW, this.SH);
+    return snap;
+  }
+  copyOne(from, to) { this.use('COPY1').tex('uT', from.tex[0]); this.draw(to.fbo, this.SW, this.SH); }
+  copySet(from, to) {
+    this.use('COPY');
+    from.tex.forEach((t, i) => this.tex('uT' + i, t));
+    this.draw(to.fbo, this.SW, this.SH);
+  }
+  freeSnapshot(s) { s.layers.forEach(l => { this.freeSet(l.set); this.freeSet(l.st); }); this.freeSet(s.ord); }
+  pushHistory() {
+    this.history.push(this.snapshotNow());
+    while (this.history.length > this.maxHistory) this.freeSnapshot(this.history.shift());
+  }
+  get canUndo() { return this.history.length > 0; }
+  undo() {
+    const s = this.history.pop();
+    if (!s) return false;
+    this.layers.forEach((L, i) => {
+      this.copySet(s.layers[i].set, L.sets[L.cur]);
+      this.copyOne(s.layers[i].st, L.st[L.sc]);
+      L.has = L.has || s.layers[i].has;
+    });
+    this.use('COPY1').tex('uT', s.ord.tex[0]);
+    this.draw(this.ord[this.ordCur].fbo, this.SW, this.SH);
+    if (s.versions.length >= this.versions.length) { this.versions = s.versions; this.curVer = s.curVer; this.uploadLut(); }
+    this.freeSnapshot(s);
+    return true;
+  }
+  clear() {
+    this.pushHistory();
+    this.layers.forEach(L => { L.sets.forEach(x => this.clearSet(x)); L.st.forEach(x => this.clearSet(x)); L.has = false; });
+    this.ord.forEach(s => this.clearSet(s, [0.5, 0, 0, 1]));
+  }
+}
+
+HP.Engine = Engine;
+HP.fitSize = fitSize;
+HP.SUNSET = SUNSET;
+})(window.HP = window.HP || {});
+
+/* ---- js/hands.js ---- */
+/* Hand tracking for the web app: MediaPipe hand landmarks -> finger count + painting fingertip, plus the same
+ * pen / brush-size logic as the Python app, a synthetic "demo hand" and a PaintSource (which pigments the brush carries). */
+(function (HP) {
+'use strict';
+
+HP.SAFE_MARGIN = 0.12;      // how far in from the camera picture's edge the drawing area starts (the "safe zone")
+const MP_VERSION = '0.10.14';
+const MP_BASE = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@' + MP_VERSION;
+const MP_MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+
+class OneEuro {
+  constructor(minCutoff, beta, dCutoff) { this.minCutoff = minCutoff || 2.2; this.beta = beta || 28; this.dCutoff = dCutoff || 1; this.reset(); }
+  reset() { this.x = null; this.dx = [0, 0]; }
+  static alpha(cutoff, dt) { const tau = 1 / (2 * Math.PI * cutoff); return 1 / (1 + tau / dt); }
+  call(v, dt) {
+    dt = Math.max(dt, 1e-3);
+    if (!this.x) { this.x = v.slice(); return this.x; }
+    const dx = [(v[0] - this.x[0]) / dt, (v[1] - this.x[1]) / dt];
+    const ad = OneEuro.alpha(this.dCutoff, dt);
+    this.dx = [ad * dx[0] + (1 - ad) * this.dx[0], ad * dx[1] + (1 - ad) * this.dx[1]];
+    const cutoff = this.minCutoff + this.beta * Math.hypot(this.dx[0], this.dx[1]);
+    const a = OneEuro.alpha(cutoff, dt);
+    this.x = [a * v[0] + (1 - a) * this.x[0], a * v[1] + (1 - a) * this.x[1]];
+    return this.x;
+  }
+}
+
+const JOINTS = [[5, 6, 8], [9, 10, 12], [13, 14, 16], [17, 18, 20]];   // (knuckle, middle joint, tip) of index..pinky
+const CONNECTIONS = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12], [9, 13],
+  [13, 14], [14, 15], [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17]];
+
+class HandTracker {
+  constructor() { this.lm = null; this.ready = false; this.error = null; this.state = {}; this.camAspect = 16 / 9; this.canvasAspect = 16 / 9; this.margin = HP.SAFE_MARGIN; }
+  async load() {
+    const vision = await import(MP_BASE + '/vision_bundle.mjs');
+    const files = await vision.FilesetResolver.forVisionTasks(MP_BASE + '/wasm');
+    const opts = d => ({ baseOptions: { modelAssetPath: MP_MODEL, delegate: d }, runningMode: 'VIDEO', numHands: 2,
+      minHandDetectionConfidence: 0.6, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5 });
+    try { this.lm = await vision.HandLandmarker.createFromOptions(files, opts('GPU')); }
+    catch (e) { this.lm = await vision.HandLandmarker.createFromOptions(files, opts('CPU')); }
+    this.ready = true;
+  }
+  setAspects(cam, canvas) { this.camAspect = cam; this.canvasAspect = canvas; }
+  toCanvas(x, y) {   // camera-normalised (already mirrored) -> canvas-normalised, using the central area
+    const cam = this.camAspect, can = this.canvasAspect;
+    const fx = cam < can ? 1 : can / cam, fy = cam < can ? cam / can : 1;
+    const cx = (x - (1 - fx) / 2) / fx, cy = (y - (1 - fy) / 2) / fy, m = this.margin;
+    return [(cx - m) / (1 - 2 * m), (cy - m) / (1 - 2 * m)];
+  }
+  /** frame: a canvas holding the MIRRORED camera picture. -> {Right, Left} each null or {tip, fingers, pts} */
+  detect(frame, ts) {
+    const out = { Right: null, Left: null };
+    if (!this.ready) return out;
+    const res = this.lm.detectForVideo(frame, ts);
+    const best = {};
+    (res.landmarks || []).forEach((lms, i) => {
+      const cls0 = res.handednesses[i][0];
+      // MediaPipe's web labels come out the opposite way round to the Python app's for the same mirrored picture:
+      // the label names the hand as seen in the (mirrored) image, so swap to get the user's own right and left hand
+      const cls = { categoryName: cls0.categoryName === 'Left' ? 'Right' : 'Left', score: cls0.score };
+      if (!(cls.categoryName in out) || cls.score <= (best[cls.categoryName] || 0)) return;
+      best[cls.categoryName] = cls.score;
+      const pts = lms.map(p => [p.x, p.y]);
+      const pts3 = lms.map(p => [p.x, p.y / this.camAspect, p.z]);
+      const [fingers, tipId] = this.classify(pts, pts3, cls.categoryName);
+      out[cls.categoryName] = { tip: this.toCanvas(pts[tipId][0], pts[tipId][1]), fingers, pts };
+    });
+    return out;
+  }
+  /** Fingers held up = straight fingers (3D, with hysteresis); the painting fingertip sticks to one finger. */
+  classify(pts, pts3, label) {
+    const st = this.state[label] || (this.state[label] = { ext: [false, false, false, false], tip: null });
+    const d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], (a[2] || 0) - (b[2] || 0));
+    JOINTS.forEach(([m, p, t], i) => {
+      const s = d(pts3[t], pts3[m]) / (d(pts3[p], pts3[m]) + d(pts3[t], pts3[p]) + 1e-6);
+      const farther = d(pts3[t], pts3[0]) > 0.95 * d(pts3[p], pts3[0]);
+      st.ext[i] = st.ext[i] ? (s > 0.70 && farther) : (s > 0.84 && farther);
+    });
+    const n = st.ext.filter(Boolean).length;
+    const thumb = d(pts[4], pts[17]) > 1.12 * d(pts[3], pts[17]);   // only decides 4 fingers vs an open palm
+    const fingers = n === 4 && thumb ? 5 : n;
+    if (st.tip === null || !st.ext[st.tip]) { const f = st.ext.findIndex(Boolean); st.tip = f < 0 ? null : f; }
+    return [fingers, st.tip === null ? 8 : JOINTS[st.tip][2]];
+  }
+}
+
+/** Pen up/down, finger-count brush size and smoothing for one hand.  update() returns the stroke segment to draw. */
+class HandCtl {
+  constructor() { this.filter = new OneEuro(); this.reset(); }
+  reset() {
+    this.pen = false; this.penVotes = 0; this.prev = null; this.radius = 24; this.speed = 0; this.lost = 0;
+    this.level = 2; this.levelVotes = 0; this.fingers = 0; this.cursor = null; this.camPts = null; this.seen = false;
+    this.justDown = false; this.filter.reset();
+  }
+  /** hand: {tip, fingers, pts} or null; W,H canvas px; sc canvas scale. -> {from, to, radius, dist} | null */
+  update(hand, dt, W, H, sc) {
+    let want = false, p = null;
+    this.justDown = false;
+    if (hand) {
+      this.lost = 0;
+      const pos = this.filter.call(hand.tip, dt);
+      this.fingers = hand.fingers; this.camPts = hand.pts;
+      const inside = pos[0] >= 0 && pos[0] <= 1 && pos[1] >= 0 && pos[1] <= 1;   // outside the safe zone: no brush at all
+      if (inside) {
+        p = [Math.min(Math.max(pos[0] * W, 0), W - 1), Math.min(Math.max(pos[1] * H, 0), H - 1)];
+        this.cursor = p;
+      } else { this.cursor = null; this.prev = null; }   // in the red zone: no brush, but the hand is still followed
+      want = this.fingers >= 1;                       // a fist lifts the brush; leaving the zone does not, so the stroke carries on when you come back
+      const cand = Math.min(Math.max(this.fingers, 1), 5) - 1;
+      if (cand !== this.level) { if (++this.levelVotes >= 3) { this.level = cand; this.levelVotes = 0; } } else this.levelVotes = 0;
+    } else {
+      this.lost++; this.camPts = null;
+      if (this.lost > 4) this.cursor = null;
+    }
+    this.seen = !!hand;
+    if (want !== this.pen) {
+      if (++this.penVotes >= (want ? 2 : 3)) { this.pen = want; this.penVotes = 0; this.prev = null; this.justDown = want; }
+    } else this.penVotes = 0;
+    if (!hand && this.lost > 4) { this.pen = false; this.prev = null; this.filter.reset(); }
+    if (!(this.pen && p)) return null;
+    if (!this.prev) this.prev = p;
+    const dist = Math.hypot(p[0] - this.prev[0], p[1] - this.prev[1]);
+    this.speed = 0.6 * this.speed + 0.4 * (dist / Math.max(dt, 1e-3));
+    const fast = Math.min(this.speed / (1400 * sc), 1);
+    const target = 25 * sc * (0.3 + 2.5 * this.level / 4) * (1.12 - 0.3 * fast);
+    this.radius = 0.8 * this.radius + 0.2 * target;
+    const seg = { from: this.prev, to: p, radius: this.radius, dist };
+    this.prev = p;
+    return seg;
+  }
+}
+
+/** Which pigments the brush carries as the hand travels (a phase ping-ponging along the five pigments). */
+class PaintSource {
+  constructor() { this.span = 8; this.u = Math.random() * this.span; this.pace = 1; }
+  newStroke() { this.u = Math.random() * this.span; this.pace = 0.7 + Math.random() * 0.7; }
+  advance(dist, sc) { this.u = (this.u + this.pace * dist / (330 * sc)) % this.span; }
+  weights() {
+    const t = 4 - Math.abs(this.u - 4);
+    const w = [0, 1, 2, 3, 4].map(i => Math.pow(Math.max(0, Math.min(1, 1 - Math.abs(i - t) / 1.35)), 1.4));
+    const m = Math.max(...w) + 1e-6;
+    return w.map(x => x / m);
+  }
+}
+
+/** A synthetic hand for trying the app without a camera. */
+class DemoHand {
+  constructor(seed) {
+    this.t = 0; this.strokeT = 0; this.down = true; this.seed = seed || 1;
+    this.ph = [0, 1, 2, 3].map(i => (i * 1.7 + this.seed * 2.3) % 6); this.pos = [0.4 + 0.1 * this.seed, 0.5];
+  }
+  update(dt) {
+    this.t += dt; this.strokeT += dt;
+    if (this.down && this.strokeT > 6) { this.down = false; this.strokeT = 0; }
+    else if (!this.down && this.strokeT > 0.8) {
+      this.down = true; this.strokeT = 0; this.ph = this.ph.map(() => Math.random() * 6); this.pos = [0.2 + Math.random() * 0.6, 0.2 + Math.random() * 0.6];
+    }
+    const s = this.strokeT, ph = this.ph;
+    this.pos = [this.pos[0] + dt * (0.22 * Math.cos(1.3 * s + ph[0]) + 0.1 * Math.cos(2.9 * s + ph[2])),
+      this.pos[1] + dt * (0.22 * Math.sin(1.1 * s + ph[1]) + 0.1 * Math.sin(2.3 * s + ph[3]))];
+    this.pos = this.pos.map(v => Math.min(0.96, Math.max(0.04, v)));
+    return { tip: this.pos.slice(), fingers: this.down ? 1 + Math.floor(this.t / 5) % 5 : 0, pts: null };
+  }
+}
+
+HP.OneEuro = OneEuro; HP.HandTracker = HandTracker; HP.HandCtl = HandCtl; HP.PaintSource = PaintSource; HP.DemoHand = DemoHand;
+HP.CONNECTIONS = CONNECTIONS;
+})(window.HP = window.HP || {});
+
+/* ---- hero/mini.js ---- */
+/* HandPaint mini: a hero-section version of HandPaint.  Mouse / touch only, always Dithered + Rainbow, transparent
+ * background.  Uses the full app's engine (shaders.js, engine.js) and PaintSource (hands.js) unchanged. */
+(function (HP) {
+'use strict';
+
+const AREA = 1280 * 720, SOFTNESS = 0.4, LOAD = 1.0, LEVEL = 2;   // the full app's defaults, medium brush
+const box = document.getElementById('box'), paint = document.getElementById('paint'), overlay = document.getElementById('overlay');
+let engine = null, dpr = 1, aspect = 0;
+const paintSrc = new HP.PaintSource();
+const mouse = { down: false, prev: null, pos: null, id: null };
+
+function start() {
+  try {
+    // Create the WebGL context with a transparent drawing buffer first: the engine's own getContext call returns this one.
+    if (!paint.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false, preserveDrawingBuffer: true })) return;
+    engine = new HP.Engine(paint, { area: AREA });
+  } catch (e) { console.warn('HandPaint mini: ' + e.message); engine = null; return; }   // fallback: the empty outlined box
+  engine.bgAlpha = 0;
+  layout(true);
+  initInput();
+  addEventListener('resize', onResize);
+  watchVisibility();
+  requestAnimationFrame(t => { lastT = t; frame(t); });
+}
+
+// ---------------------------------------------------------------------------------------------- size
+let resizeTimer = 0;
+function onResize() { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => layout(false), 150); }
+function layout(first) {
+  const w = Math.max(1, box.clientWidth), h = Math.max(1, box.clientHeight), ar = w / h;
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  // The simulation follows the box's shape.  Changing it clears the paint, so only do that when the shape really changes.
+  if (first || Math.abs(ar / aspect - 1) > 0.04) { aspect = ar; engine.setAspect(w, h, AREA); }
+  for (const c of [paint, overlay]) {
+    const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+    if (c.width !== pw || c.height !== ph) { c.width = pw; c.height = ph; }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------- input
+function canvasPos(e) { const r = paint.getBoundingClientRect(); return [(e.clientX - r.left) / r.width * engine.CW, (e.clientY - r.top) / r.height * engine.CH]; }
+const radius = () => 25 * engine.sc * (0.3 + 2.5 * LEVEL / 4);
+function applyPaint(from, to, dist) {
+  paintSrc.advance(dist, engine.sc);
+  const r = radius();
+  engine.paint(from, to, { layer: 0, radius: r, softness: SOFTNESS, palette: 0, solid: null,
+    amount: LOAD * 0.45 * (0.12 + Math.min(dist / (2 * r), 1.2)), weights: paintSrc.weights() });
+}
+function initInput() {
+  paint.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || mouse.down) return;
+    paint.setPointerCapture(e.pointerId);
+    mouse.down = true; mouse.id = e.pointerId; mouse.prev = canvasPos(e); mouse.pos = e.pointerType === 'mouse' ? mouse.prev : null;
+    paintSrc.newStroke();
+    applyPaint(mouse.prev, mouse.prev, 0);     // a click alone leaves a dab
+    e.preventDefault();
+  });
+  paint.addEventListener('pointermove', e => {
+    const p = canvasPos(e);
+    mouse.pos = e.pointerType === 'mouse' ? p : null;   // the brush ring is for mice only
+    if (!mouse.down || e.pointerId !== mouse.id) return;
+    const dist = Math.hypot(p[0] - mouse.prev[0], p[1] - mouse.prev[1]);
+    if (dist < 0.3) return;
+    applyPaint(mouse.prev, p, dist);
+    mouse.prev = p;
+  });
+  const up = e => { if (e.pointerId === mouse.id) { mouse.down = false; mouse.id = null; if (e.pointerType !== 'mouse') mouse.pos = null; } };
+  paint.addEventListener('pointerup', up); paint.addEventListener('pointercancel', up);
+  paint.addEventListener('pointerleave', () => { if (!mouse.down) mouse.pos = null; });
+}
+
+// ---------------------------------------------------------------------------------------------- loop
+let lastT = 0, physAcc = 0, running = true, visible = true, onScreen = true, rafId = 0;
+function frame(now) {
+  rafId = requestAnimationFrame(frame);
+  const dt = Math.min((now - lastT) / 1000, 0.1); lastT = now;
+  physAcc += dt;
+  if (physAcc >= 1 / 22) { engine.step(physAcc * 30); physAcc = 0; }   // the paint keeps bleeding, ~22 passes a second
+  engine.renderTo(null, paint.width, paint.height, { alpha: 1, checker: false });
+  drawOverlay();
+}
+function drawOverlay() {
+  const g = overlay.getContext('2d'), k = overlay.width / engine.CW;
+  g.clearRect(0, 0, overlay.width, overlay.height);
+  if (!mouse.pos) return;
+  const ring = (r, w) => { g.lineWidth = w * dpr; g.beginPath(); g.arc(mouse.pos[0] * k, mouse.pos[1] * k, Math.max(2, r * k), 0, 7); g.stroke(); };
+  g.strokeStyle = mouse.down ? '#DC2828' : '#5A5A5A';
+  ring(radius(), 1.5); ring(radius() * (1 + 0.6 * SOFTNESS), 1);
+}
+/** Pause while the tab is hidden or the hero is scrolled out of view. */
+function setRunning() {
+  const want = visible && onScreen;
+  if (want === running) return;
+  running = want;
+  if (running) rafId = requestAnimationFrame(t => { lastT = t; frame(t); }); else cancelAnimationFrame(rafId);
+}
+function watchVisibility() {
+  document.addEventListener('visibilitychange', () => { visible = !document.hidden; setRunning(); });
+  if ('IntersectionObserver' in window) new IntersectionObserver(es => { onScreen = es[0].isIntersecting; setRunning(); }).observe(box);
+}
+
+start();
+})(window.HP = window.HP || {});
+
+</script>
+</body>
+</html>
