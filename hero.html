@@ -7,10 +7,10 @@
 <style>
 html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
 #box { position: absolute; inset: 0; box-sizing: border-box; border: 1px solid #111111; overflow: hidden; }
-#hint { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; z-index: 0;
+#hint { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 0 24px; box-sizing: border-box; z-index: 0;
   color: #111111; text-align: center; pointer-events: none; user-select: none; -webkit-user-select: none; }
-#hint .h1 { font: 16px/1.3 "Helvetica Neue", Helvetica, Arial, sans-serif; }
-#hint .h2 { font: 12px/1.3 "Courier New", Courier, monospace; }
+#hint .h1 { max-width: 580px; font: 18px/1.4 "Helvetica Neue", Helvetica, Arial, sans-serif; }
+#hint .h2 { font: 14px/1.4 "Courier New", Courier, monospace; }
 #paint, #overlay { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 #paint { z-index: 1; touch-action: none; cursor: none; }
 #overlay { z-index: 2; pointer-events: none; }
@@ -18,7 +18,7 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 </head>
 <body>
 <div id="box">
-  <div id="hint"><span class="h1">Let&rsquo;s create something together</span><span class="h2">(click and drag to paint)</span></div>
+  <div id="hint"><span class="h1">Camille is a Brooklyn-based creative specializing in design, visual storytelling, and touches of whimsy.</span><span class="h2">Let&rsquo;s make something beautiful together <span style="white-space:nowrap">(click and drag to paint)!</span></span></div>
   <canvas id="paint"></canvas>
   <canvas id="overlay"></canvas>
 </div>
