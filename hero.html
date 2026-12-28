@@ -8,7 +8,7 @@
 html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
 #box { position: absolute; inset: 0; overflow: hidden; }
 #paint, #overlay { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-#paint { z-index: 1; touch-action: none; cursor: none; }
+#paint { z-index: 1; touch-action: none; }
 #overlay { z-index: 2; pointer-events: none; }
 </style>
 </head>
@@ -1187,7 +1187,7 @@ function frame(now) {
   physAcc += dt;
   if (physAcc >= 1 / 22) { engine.step(physAcc * 30); fade(physAcc); physAcc = 0; }   // the paint bleeds and fades, ~22 passes a second
   engine.renderTo(null, paint.width, paint.height, { alpha: 1, checker: false });
-  drawOverlay();
+  // no brush ring: the visitor keeps their own cursor
 }
 function fade(sec) {
   const L = engine.layers[0];
