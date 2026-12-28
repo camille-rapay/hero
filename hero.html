@@ -7,10 +7,6 @@
 <style>
 html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
 #box { position: absolute; inset: 0; box-sizing: border-box; border: 1px solid #111111; overflow: hidden; }
-#hint { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 0 24px; box-sizing: border-box; z-index: 0;
-  color: #111111; text-align: center; pointer-events: none; user-select: none; -webkit-user-select: none; }
-#hint .h1 { max-width: 520px; font: 16px/1.4 "Helvetica Neue", Helvetica, Arial, sans-serif; }
-#hint .h2 { font: 14px/1.4 "Courier New", Courier, monospace; }
 #paint, #overlay { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 #paint { z-index: 1; touch-action: none; cursor: none; }
 #overlay { z-index: 2; pointer-events: none; }
@@ -18,7 +14,6 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 </head>
 <body>
 <div id="box">
-  <div id="hint"><span class="h1">Let&rsquo;s make something beautiful together!</span><span class="h2">Click + drag to paint</span></div>
   <canvas id="paint"></canvas>
   <canvas id="overlay"></canvas>
 </div>
@@ -1092,6 +1087,25 @@ HP.CONNECTIONS = CONNECTIONS;
 'use strict';
 
 const AREA = 1280 * 720, SOFTNESS = 0.4, LOAD = 1.0, LEVEL = 2;   // the full app's defaults, medium brush
+// The look of the hero version: a stronger bleed than the full app, and paint that fades away a few seconds after it is laid.
+const LOOK = { bleed: 2.6, flow: 20, front: 0.962 };              // full app: bleed 1, flow 11, front 0.952
+const FADE = { tau: 3.4, lin: 0.09 };                             // per second: exponential fade (tau s) plus a steady wipe (pigment units / s)
+
+// Thins every texel's paint (pigments, palette data, solid paint and mass all scale together, so colours stay right).
+const FADE_SRC = `
+in vec2 vUv;
+uniform sampler2D uT0, uT1, uT2, uT3;
+uniform float uK, uLin;
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+layout(location = 2) out vec4 o2;
+layout(location = 3) out vec4 o3;
+void main() {
+  vec4 a0 = texture(uT0, vUv), a1 = texture(uT1, vUv), a2 = texture(uT2, vUv), a3 = texture(uT3, vUv);
+  float t = dot(a0, STR) + a1.r * STR4;
+  float k = t > 1e-4 ? uK * max(t - uLin, 0.0) / t : 0.0;
+  o0 = a0 * k; o1 = a1 * k; o2 = a2 * k; o3 = vec4(a3.rgb, a3.a * k);
+}`;
 const box = document.getElementById('box'), paint = document.getElementById('paint'), overlay = document.getElementById('overlay');
 let engine = null, dpr = 1, aspect = 0;
 const paintSrc = new HP.PaintSource();
@@ -1104,6 +1118,8 @@ function start() {
     engine = new HP.Engine(paint, { area: AREA });
   } catch (e) { console.warn('HandPaint mini: ' + e.message); engine = null; return; }   // fallback: the empty outlined box
   engine.bgAlpha = 0;
+  Object.assign(engine, LOOK);
+  engine.program('FADE', HP.shaders.HEAD + FADE_SRC);
   layout(true);
   initInput();
   addEventListener('resize', onResize);
@@ -1163,9 +1179,19 @@ function frame(now) {
   rafId = requestAnimationFrame(frame);
   const dt = Math.min((now - lastT) / 1000, 0.1); lastT = now;
   physAcc += dt;
-  if (physAcc >= 1 / 22) { engine.step(physAcc * 30); physAcc = 0; }   // the paint keeps bleeding, ~22 passes a second
+  if (physAcc >= 1 / 22) { engine.step(physAcc * 30); fade(physAcc); physAcc = 0; }   // the paint bleeds and fades, ~22 passes a second
   engine.renderTo(null, paint.width, paint.height, { alpha: 1, checker: false });
   drawOverlay();
+}
+function fade(sec) {
+  const L = engine.layers[0];
+  if (!L.has) return;
+  const src = L.sets[L.cur], dst = L.sets[1 - L.cur];
+  engine.use('FADE');
+  src.tex.forEach((t, i) => engine.tex('uT' + i, t));
+  engine.set1('uK', Math.exp(-sec / FADE.tau)).set1('uLin', FADE.lin * sec);
+  engine.draw(dst.fbo, engine.SW, engine.SH);
+  L.cur = 1 - L.cur;
 }
 function drawOverlay() {
   const g = overlay.getContext('2d'), k = overlay.width / engine.CW;
@@ -1187,6 +1213,7 @@ function watchVisibility() {
   if ('IntersectionObserver' in window) new IntersectionObserver(es => { onScreen = es[0].isIntersecting; setRunning(); }).observe(box);
 }
 
+window.HPMini = { LOOK, FADE, get engine() { return engine; }, applyPaint };
 start();
 })(window.HP = window.HP || {});
 
